@@ -6,8 +6,11 @@
 #endif
 
 #include <chrono>
+#include <exception>
 #include <format>
 #include <iostream>
+#include <string_view>
+#include <vector>
 
 namespace psi::test {
 
@@ -124,13 +127,13 @@ void TestLib::add_test(const TestCase &tc)
     auto &tests_ref = tests();
 
     if (auto it = tests_ref.m_tests_indices.find(tc.m_test_group); it != tests_ref.m_tests_indices.end()) {
-        it->second->emplace_back(tc);
+        tests_ref.m_tests_list[it->second].emplace_back(tc);
         ++tests_ref.m_total_tests_number;
         return;
     }
 
+    tests_ref.m_tests_indices.emplace(tc.m_test_group, tests_ref.m_tests_list.size());
     tests_ref.m_tests_list.emplace_back(std::vector<TestCase> {tc});
-    tests_ref.m_tests_indices.emplace(tc.m_test_group, tests_ref.m_tests_list.rbegin());
     ++tests_ref.m_total_tests_number;
 }
 
@@ -139,95 +142,122 @@ TestLib::TestCase *TestLib::current_running_test()
     return m_current_running_test;
 }
 
-static bool matches_pattern(const std::string &group, const std::string &name, const std::string &pattern)
+// Glob match: '*' matches any sequence, '?' any single character.
+static bool glob_match(std::string_view pattern, std::string_view text)
 {
-    if (pattern.empty() || pattern == "*") {
-        return true;
+    size_t p = 0;
+    size_t t = 0;
+    size_t star = std::string_view::npos;
+    size_t star_text = 0;
+    while (t < text.size()) {
+        if (p < pattern.size() && (pattern[p] == '?' || pattern[p] == text[t])) {
+            ++p;
+            ++t;
+        } else if (p < pattern.size() && pattern[p] == '*') {
+            star = p++;
+            star_text = t;
+        } else if (star != std::string_view::npos) {
+            p = star + 1;
+            t = ++star_text;
+        } else {
+            return false;
+        }
     }
-    // "Group.*" → match by group name only
-    if (pattern.size() > 2 && pattern.ends_with(".*")) {
-        return group == pattern.substr(0, pattern.size() - 2);
+    while (p < pattern.size() && pattern[p] == '*') {
+        ++p;
     }
-    // "Group.Name" → exact full name match
-    const std::string full = group + "." + name;
-    return full == pattern;
+    return p == pattern.size();
 }
+
+static std::vector<std::string> split_patterns(std::string_view sv)
+{
+    std::vector<std::string> patterns;
+    while (!sv.empty()) {
+        const auto pos = sv.find(':');
+        if (pos != 0) {
+            patterns.emplace_back(sv.substr(0, pos));
+        }
+        if (pos == std::string_view::npos) {
+            break;
+        }
+        sv.remove_prefix(pos + 1);
+    }
+    return patterns;
+}
+
+// gtest-style filter: "POSITIVE[:POSITIVE...][-NEGATIVE[:NEGATIVE...]]", patterns are globs on "Group.Name".
+struct TestFilter {
+    std::vector<std::string> positive;
+    std::vector<std::string> negative;
+
+    explicit TestFilter(std::string_view filter)
+    {
+        const auto dash = filter.find('-');
+        positive = split_patterns(filter.substr(0, dash));
+        if (dash != std::string_view::npos) {
+            negative = split_patterns(filter.substr(dash + 1));
+        }
+        if (positive.empty()) {
+            positive.emplace_back("*");
+        }
+    }
+
+    bool matches(const std::string &full_name) const
+    {
+        for (const auto &pat : negative) {
+            if (glob_match(pat, full_name)) {
+                return false;
+            }
+        }
+        for (const auto &pat : positive) {
+            if (glob_match(pat, full_name)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // A disabled test runs only when a positive pattern without wildcards names it.
+    bool selects_explicitly(const std::string &full_name) const
+    {
+        for (const auto &pat : positive) {
+            if (pat.find_first_of("*?") == std::string::npos && pat == full_name) {
+                return true;
+            }
+        }
+        return false;
+    }
+};
 
 static bool is_disabled_test(const std::string &group, const std::string &name)
 {
     return name.starts_with("DISABLED_") || group.starts_with("DISABLED_");
 }
 
-// Returns true when a disabled test should be skipped (no explicit filter selects it).
-static bool should_skip_disabled(const std::string &group, const std::string &name, const std::string &filter)
-{
-    if (filter.empty() || filter == "*") {
-        return true; // wildcard — skip disabled
-    }
-    std::string_view sv(filter);
-    while (!sv.empty()) {
-        auto pos = sv.find(':');
-        std::string pat(sv.substr(0, pos));
-        // Exact Group.Name pattern (not a wildcard) — treat as explicit selection
-        const bool is_wildcard = pat.empty() || pat == "*" || pat.ends_with(".*");
-        if (!is_wildcard && matches_pattern(group, name, pat)) {
-            return false; // explicitly selected → don't skip
-        }
-        if (pos == std::string_view::npos) break;
-        sv.remove_prefix(pos + 1);
-    }
-    return true;
-}
-
 TestLib::Tests TestLib::get_filtered_tests(const std::string &filter, bool also_run_disabled)
 {
     auto &tests_ref = tests();
+    const TestFilter test_filter(filter);
 
     TestLib::Tests result;
 
-    // Helper: should this test case be included?
-    auto include_test = [&](const TestCase &tc) -> bool {
-        const bool disabled = is_disabled_test(tc.m_test_group, tc.m_test_name);
-        if (disabled) {
-            if (!also_run_disabled && should_skip_disabled(tc.m_test_group, tc.m_test_name, filter)) {
+    for (const auto &[group, index] : tests_ref.m_tests_indices) {
+        for (const auto &tc : tests_ref.m_tests_list[index]) {
+            const std::string full_name = tc.m_test_group + "." + tc.m_test_name;
+            if (!test_filter.matches(full_name)) {
+                continue;
+            }
+            if (is_disabled_test(tc.m_test_group, tc.m_test_name) && !also_run_disabled
+                && !test_filter.selects_explicitly(full_name)) {
                 ++result.m_disabled_count;
-                return false;
-            }
-        }
-        // Apply normal filter
-        if (filter.empty() || filter == "*") {
-            return true;
-        }
-        std::vector<std::string> patterns;
-        {
-            std::string_view sv(filter);
-            while (!sv.empty()) {
-                auto pos = sv.find(':');
-                patterns.emplace_back(sv.substr(0, pos));
-                if (pos == std::string_view::npos) break;
-                sv.remove_prefix(pos + 1);
-            }
-        }
-        for (const auto &pat : patterns) {
-            if (matches_pattern(tc.m_test_group, tc.m_test_name, pat)) {
-                return true;
-            }
-        }
-        return false;
-    };
-
-    for (const auto &tg : tests_ref.m_tests_list) {
-        for (const auto &tc : tg) {
-            if (!include_test(tc)) {
                 continue;
             }
             if (auto it = result.m_tests_indices.find(tc.m_test_group); it != result.m_tests_indices.end()) {
-                it->second->emplace_back(tc);
-                ++result.m_total_tests_number;
-                continue;
+                result.m_tests_list[it->second].emplace_back(tc);
+            } else {
+                result.m_tests_indices.emplace(tc.m_test_group, result.m_tests_list.size());
+                result.m_tests_list.emplace_back(std::vector<TestCase> {tc});
             }
-            result.m_tests_list.emplace_back(std::vector<TestCase> {tc});
-            result.m_tests_indices.emplace(tc.m_test_group, result.m_tests_list.rbegin());
             ++result.m_total_tests_number;
         }
     }
@@ -240,7 +270,7 @@ void TestLib::TestCase::fail_test(const std::string &msg, bool is_assert)
     m_test_result.m_is_failed = true;
     std::cout << msg << std::endl;
     if (is_assert) {
-        throw std::runtime_error(msg);
+        throw AssertionFailure(msg);
     }
 }
 
@@ -249,8 +279,7 @@ void TestLib::TestCase::fail_test(const std::wstring &msg, bool is_assert)
     m_test_result.m_is_failed = true;
     std::wcout << msg << std::endl;
     if (is_assert) {
-        /// @todo convert wchar_t* to char*
-        throw std::runtime_error("wchar failed");
+        throw AssertionFailure("[PSI-TEST] wide-string assertion failed");
     }
 }
 
@@ -298,12 +327,27 @@ TestLib::CmdOptions TestLib::parse_args(std::span<char *> argv)
 
 int TestLib::run(const CmdOptions &opts)
 {
+    // Re-entrant: a test may run other tests (the framework's own tests do); the outer test
+    // and the colour setting are restored on return.
+    struct RestoreState {
+        TestCase *test = m_current_running_test;
+        bool use_color = s_use_color;
+        RestoreState() = default;
+        RestoreState(const RestoreState &) = delete;
+        RestoreState &operator=(const RestoreState &) = delete;
+        ~RestoreState()
+        {
+            m_current_running_test = test;
+            s_use_color = use_color;
+        }
+    } restore_state;
+
     s_use_color = opts.color;
     if (opts.list_tests) {
         const auto &tests_ref = tests();
         for (const auto &test_idx : tests_ref.m_tests_indices) {
             std::cout << test_idx.first << ".\n";
-            for (const auto &tc : *test_idx.second) {
+            for (const auto &tc : tests_ref.m_tests_list[test_idx.second]) {
                 std::cout << "  " << tc.m_test_name << "\n";
             }
         }
@@ -316,7 +360,7 @@ int TestLib::run(const CmdOptions &opts)
         auto c = GREEN();
         std::cout << "[==========]";
     }
-    const auto filtered = get_filtered_tests(opts.filter, opts.also_run_disabled);
+    auto filtered = get_filtered_tests(opts.filter, opts.also_run_disabled);
     std::cout << std::format(" Running {} test{} from {} test suite{}.",
                              filtered.m_total_tests_number,
                              filtered.m_total_tests_number != 1 ? "s" : "",
@@ -330,10 +374,10 @@ int TestLib::run(const CmdOptions &opts)
             std::cout << "[----------]";
         }
         std::cout << std::format(" {} test{} from {}",
-                                 test_idx.second->size(),
-                                 test_idx.second->size() != 1 ? "s" : "",
+                                 filtered.m_tests_list[test_idx.second].size(),
+                                 filtered.m_tests_list[test_idx.second].size() != 1 ? "s" : "",
                                  test_idx.first) << std::endl;
-        auto &test_group = *test_idx.second;
+        auto &test_group = filtered.m_tests_list[test_idx.second];
         const auto tg_start = std::chrono::high_resolution_clock::now();
         for (auto &test_case : test_group) {
             {
@@ -344,7 +388,17 @@ int TestLib::run(const CmdOptions &opts)
             m_current_running_test = &test_case;
 
             const auto tc_start = std::chrono::high_resolution_clock::now();
-            test_case.m_fn();
+            // A failed ASSERT_* throws to leave the test; any other exception from the code under
+            // test fails only this test too. Uncaught, either one used to terminate the whole run.
+            try {
+                test_case.m_fn();
+            } catch (const AssertionFailure &) {
+                // already reported by fail_test()
+            } catch (const std::exception &e) {
+                test_case.fail_test(std::string("[PSI-TEST] uncaught exception: ") + e.what());
+            } catch (...) {
+                test_case.fail_test(std::string("[PSI-TEST] uncaught exception of unknown type"));
+            }
             const auto tc_end = std::chrono::high_resolution_clock::now();
             const auto tc_time = std::chrono::duration_cast<std::chrono::milliseconds>(tc_end - tc_start).count();
             verify_and_clear_expectations(test_case);
@@ -368,8 +422,8 @@ int TestLib::run(const CmdOptions &opts)
             std::cout << "[----------]";
         }
         std::cout << std::format(" {} test{} from {} ({} ms total)",
-                                 test_idx.second->size(),
-                                 test_idx.second->size() != 1 ? "s" : "",
+                                 test_group.size(),
+                                 test_group.size() != 1 ? "s" : "",
                                  test_idx.first, tg_time)
                   << std::endl
                   << std::endl;
@@ -398,7 +452,7 @@ int TestLib::run(const CmdOptions &opts)
                                      failed != 1 ? "s" : "");
         }
         for (const auto &test_idx : filtered.m_tests_indices) {
-            for (const auto &tc : *test_idx.second) {
+            for (const auto &tc : filtered.m_tests_list[test_idx.second]) {
                 if (tc.m_test_result.m_is_failed) {
                     auto c = RED();
                     std::cout << std::format("[  FAILED  ] {}.{}\n", tc.m_test_group, tc.m_test_name);

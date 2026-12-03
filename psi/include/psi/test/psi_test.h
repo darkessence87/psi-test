@@ -7,6 +7,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -52,6 +53,11 @@ private:
 };
 
 using FnExpectationsList = std::vector<std::shared_ptr<IFnExpectation>>;
+
+/// @brief Thrown by a failed ASSERT_* to leave the test body; the runner catches it.
+struct AssertionFailure : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
 
 struct TestLib {
     static void init();
@@ -99,7 +105,9 @@ struct TestLib {
 private:
     struct Tests {
         using TestsHolder = std::deque<std::vector<TestCase>>;
-        using TestsIndices = std::map<std::string, TestsHolder::reverse_iterator>;
+        // Group name -> position in m_tests_list. An index, not an iterator: deque::emplace_back
+        // invalidates every iterator, and with ~100 groups stored iterators pointed to freed memory.
+        using TestsIndices = std::map<std::string, size_t>;
         TestsHolder m_tests_list;
         TestsIndices m_tests_indices;
         size_t m_total_tests_number = 0;

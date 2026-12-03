@@ -308,18 +308,19 @@ inline void EXPECT_NE(std::nullptr_t, const std::shared_ptr<T> &ptr)
     EXPECT_NE(ptr, nullptr);
 }
 
-template <typename T>
-    requires std::integral<T>
-inline void EXPECT_GE(T &&arg1, T &&arg2)
+// Two template parameters, like EXPECT_LE: with one, EXPECT_GE(x, 3) for an lvalue x did not compile.
+template <typename T1, typename T2>
+    requires std::integral<std::remove_cvref_t<T1>> && std::integral<std::remove_cvref_t<T2>>
+inline void EXPECT_GE(T1 &&arg1, T2 &&arg2)
 {
-    COMPARE(std::forward<T>(arg1), std::forward<T>(arg2), ComparisonOperation::GreaterOrEqual);
+    COMPARE(std::forward<T1>(arg1), std::forward<T2>(arg2), ComparisonOperation::GreaterOrEqual);
 }
 
-template <typename T>
-    requires std::integral<T>
-inline void ASSERT_GE(T &&arg1, T &&arg2)
+template <typename T1, typename T2>
+    requires std::integral<std::remove_cvref_t<T1>> && std::integral<std::remove_cvref_t<T2>>
+inline void ASSERT_GE(T1 &&arg1, T2 &&arg2)
 {
-    COMPARE(std::forward<T>(arg1), std::forward<T>(arg2), ComparisonOperation::GreaterOrEqual, true);
+    COMPARE(std::forward<T1>(arg1), std::forward<T2>(arg2), ComparisonOperation::GreaterOrEqual, true);
 }
 
 template <typename T1, typename T2>
@@ -394,6 +395,7 @@ inline FnExpectation<R, Args...> &EXPECT_CALL(std::shared_ptr<MockedFn<std::func
     return *exp_ptr;
 }
 
-inline void MOCK_VERIFY_EXPECTATIONS();
+// Defined in psi_mock.cpp: declared `inline` here it could not be linked from any other file.
+void MOCK_VERIFY_EXPECTATIONS();
 
 } // namespace psi::test
