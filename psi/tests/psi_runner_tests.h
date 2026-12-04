@@ -11,6 +11,7 @@
 
 #include <iomanip>
 #include <iostream>
+#include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -23,14 +24,65 @@ namespace selftest {
 inline bool g_reached_after_assert = false;
 inline int g_asserts_thrown = 0;
 
+/// Thread-safe capture buffer. Other threads (e.g. the psi-logger writer) may write to std::cout
+/// while it is redirected, or still hold the buffer just after it is restored: so every write
+/// takes a lock, and the buffer is never destroyed.
+template <typename CharT>
+class SyncCaptureBuf : public std::basic_streambuf<CharT>
+{
+    using Base = std::basic_streambuf<CharT>;
+
+public:
+    static SyncCaptureBuf &instance()
+    {
+        static auto *buf = new SyncCaptureBuf(); // leaked on purpose, see above
+        return *buf;
+    }
+
+    void reset()
+    {
+        std::lock_guard lock(m_mtx);
+        m_text.clear();
+    }
+
+    std::basic_string<CharT> text() const
+    {
+        std::lock_guard lock(m_mtx);
+        return m_text;
+    }
+
+protected:
+    typename Base::int_type overflow(typename Base::int_type ch) override
+    {
+        if (!Base::traits_type::eq_int_type(ch, Base::traits_type::eof())) {
+            std::lock_guard lock(m_mtx);
+            m_text.push_back(Base::traits_type::to_char_type(ch));
+        }
+        return Base::traits_type::not_eof(ch);
+    }
+
+    std::streamsize xsputn(const CharT *s, std::streamsize n) override
+    {
+        std::lock_guard lock(m_mtx);
+        m_text.append(s, static_cast<size_t>(n));
+        return n;
+    }
+
+private:
+    mutable std::mutex m_mtx;
+    std::basic_string<CharT> m_text;
+};
+
 /// Captures std::cout and std::wcout while alive.
 class OutputCapture
 {
 public:
     OutputCapture()
-        : m_old(std::cout.rdbuf(m_out.rdbuf()))
-        , m_old_w(std::wcout.rdbuf(m_wout.rdbuf()))
     {
+        SyncCaptureBuf<char>::instance().reset();
+        SyncCaptureBuf<wchar_t>::instance().reset();
+        m_old = std::cout.rdbuf(&SyncCaptureBuf<char>::instance());
+        m_old_w = std::wcout.rdbuf(&SyncCaptureBuf<wchar_t>::instance());
     }
 
     ~OutputCapture()
@@ -44,19 +96,17 @@ public:
 
     std::string out() const
     {
-        return m_out.str();
+        return SyncCaptureBuf<char>::instance().text();
     }
 
     std::wstring wout() const
     {
-        return m_wout.str();
+        return SyncCaptureBuf<wchar_t>::instance().text();
     }
 
 private:
-    std::ostringstream m_out;
-    std::wostringstream m_wout;
-    std::streambuf *m_old;
-    std::wstreambuf *m_old_w;
+    std::streambuf *m_old = nullptr;
+    std::wstreambuf *m_old_w = nullptr;
 };
 
 struct NestedRun {

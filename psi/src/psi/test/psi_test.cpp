@@ -229,6 +229,14 @@ struct TestFilter {
     }
 };
 
+// Plural suffix as a string_view: an empty one carries no pointer, so std::format reads nothing.
+// (With "" literals, clang-cl ASan in release reports a global-buffer-overflow: the linker folds
+// identical literals across TUs and the folded "" can land in another global's redzone.)
+static std::string_view plural(size_t n, std::string_view suffix = "s")
+{
+    return n != 1 ? suffix : std::string_view {};
+}
+
 static bool is_disabled_test(const std::string &group, const std::string &name)
 {
     return name.starts_with("DISABLED_") || group.starts_with("DISABLED_");
@@ -363,9 +371,9 @@ int TestLib::run(const CmdOptions &opts)
     auto filtered = get_filtered_tests(opts.filter, opts.also_run_disabled);
     std::cout << std::format(" Running {} test{} from {} test suite{}.",
                              filtered.m_total_tests_number,
-                             filtered.m_total_tests_number != 1 ? "s" : "",
+                             plural(filtered.m_total_tests_number),
                              filtered.m_tests_list.size(),
-                             filtered.m_tests_list.size() != 1 ? "s" : "")
+                             plural(filtered.m_tests_list.size()))
               << std::endl;
     const auto total_start = std::chrono::high_resolution_clock::now();
     for (const auto &test_idx : filtered.m_tests_indices) {
@@ -375,7 +383,7 @@ int TestLib::run(const CmdOptions &opts)
         }
         std::cout << std::format(" {} test{} from {}",
                                  filtered.m_tests_list[test_idx.second].size(),
-                                 filtered.m_tests_list[test_idx.second].size() != 1 ? "s" : "",
+                                 plural(filtered.m_tests_list[test_idx.second].size()),
                                  test_idx.first) << std::endl;
         auto &test_group = filtered.m_tests_list[test_idx.second];
         const auto tg_start = std::chrono::high_resolution_clock::now();
@@ -423,7 +431,7 @@ int TestLib::run(const CmdOptions &opts)
         }
         std::cout << std::format(" {} test{} from {} ({} ms total)",
                                  test_group.size(),
-                                 test_group.size() != 1 ? "s" : "",
+                                 plural(test_group.size()),
                                  test_idx.first, tg_time)
                   << std::endl
                   << std::endl;
@@ -436,20 +444,20 @@ int TestLib::run(const CmdOptions &opts)
     }
     std::cout << std::format(" {} test{} from {} test suite{} ran. ({} ms total)",
                              filtered.m_total_tests_number,
-                             filtered.m_total_tests_number != 1 ? "s" : "",
+                             plural(filtered.m_total_tests_number),
                              filtered.m_tests_list.size(),
-                             filtered.m_tests_list.size() != 1 ? "s" : "",
+                             plural(filtered.m_tests_list.size()),
                              total_time)
               << std::endl;
     if (failed == 0) {
         auto c = GREEN();
         std::cout << std::format("[  PASSED  ] {} test{}.\n", filtered.m_total_tests_number,
-                                 filtered.m_total_tests_number != 1 ? "s" : "");
+                                 plural(filtered.m_total_tests_number));
     } else {
         {
             auto c = RED();
             std::cout << std::format("[  FAILED  ] {} test{}, listed below:\n", failed,
-                                     failed != 1 ? "s" : "");
+                                     plural(static_cast<size_t>(failed)));
         }
         for (const auto &test_idx : filtered.m_tests_indices) {
             for (const auto &tc : filtered.m_tests_list[test_idx.second]) {
@@ -459,12 +467,12 @@ int TestLib::run(const CmdOptions &opts)
                 }
             }
         }
-        std::cout << std::format("\n {} FAILED TEST{}\n", failed, failed != 1 ? "S" : "");
+        std::cout << std::format("\n {} FAILED TEST{}\n", failed, plural(static_cast<size_t>(failed), "S"));
     }
     if (filtered.m_disabled_count > 0) {
         std::cout << std::format("  YOU HAVE {} DISABLED TEST{}\n",
                                  filtered.m_disabled_count,
-                                 filtered.m_disabled_count != 1 ? "S" : "");
+                                 plural(filtered.m_disabled_count, "S"));
     }
 
     return failed;
