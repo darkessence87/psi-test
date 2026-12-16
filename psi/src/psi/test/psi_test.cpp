@@ -6,10 +6,15 @@
 #endif
 
 #include <chrono>
+#include <condition_variable>
+#include <cstdlib>
 #include <exception>
 #include <format>
+#include <fstream>
 #include <iostream>
+#include <mutex>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace psi::test {
@@ -73,7 +78,9 @@ int TestLib::run()
 
 int TestLib::run(const std::string &filter)
 {
-    return run(CmdOptions{.filter = filter});
+    CmdOptions opts;
+    opts.filter = filter;
+    return run(opts);
 }
 
 void TestLib::verify_expectations()
@@ -273,9 +280,35 @@ TestLib::Tests TestLib::get_filtered_tests(const std::string &filter, bool also_
     return result;
 }
 
+namespace {
+/// Checks may fail on other threads than the one that runs the test.
+std::mutex &failures_mutex()
+{
+    static auto *mtx = new std::mutex(); // never destroyed: used until the very end of the process
+    return *mtx;
+}
+
+std::string narrow(const std::wstring &text)
+{
+    std::string result;
+    result.reserve(text.size());
+    for (const wchar_t c : text) {
+        result.push_back(static_cast<unsigned long>(c) < 128 ? static_cast<char>(c) : '?');
+    }
+    return result;
+}
+
+void record_failure(TestLib::TestCase &test, std::string file, int line, std::string message)
+{
+    std::lock_guard<std::mutex> lock(failures_mutex());
+    test.m_test_result.m_is_failed = true;
+    test.m_test_result.m_failures.push_back({std::move(file), line, std::move(message)});
+}
+} // namespace
+
 void TestLib::TestCase::fail_test(const std::string &msg, bool is_assert)
 {
-    m_test_result.m_is_failed = true;
+    record_failure(*this, {}, 0, msg);
     std::cout << msg << std::endl;
     if (is_assert) {
         throw AssertionFailure(msg);
@@ -284,11 +317,59 @@ void TestLib::TestCase::fail_test(const std::string &msg, bool is_assert)
 
 void TestLib::TestCase::fail_test(const std::wstring &msg, bool is_assert)
 {
-    m_test_result.m_is_failed = true;
+    record_failure(*this, {}, 0, narrow(msg));
     std::wcout << msg << std::endl;
     if (is_assert) {
         throw AssertionFailure("[PSI-TEST] wide-string assertion failed");
     }
+}
+
+void TestLib::print(const std::string &line)
+{
+    std::cout << line << std::endl;
+}
+
+void TestLib::report_failure(const std::string &message,
+                             const std::wstring &wide_message,
+                             const std::string &extra,
+                             const std::source_location &where)
+{
+    auto *test = current_running_test();
+    if (!test) {
+        return;
+    }
+
+    const std::string file = where.file_name();
+    const int line = static_cast<int>(where.line());
+    std::string text = wide_message.empty() ? message : narrow(wide_message);
+    if (!extra.empty()) {
+        text += "\n" + extra;
+    }
+    record_failure(*test, file, line, text);
+
+    // "<file>:<line>:" is what editors and CI logs turn into a link.
+    std::cout << file << ":" << line << ": Failure" << std::endl;
+    if (wide_message.empty()) {
+        std::cout << message << std::endl;
+    } else {
+        std::wcout << wide_message << std::endl;
+    }
+    if (!extra.empty()) {
+        std::cout << extra << std::endl;
+    }
+}
+
+/// @return the number @p text starts with; 0 if it starts with none.
+static int to_int(std::string_view text)
+{
+    int value = 0;
+    for (const char c : text) {
+        if (c < '0' || c > '9' || value > 100000000) {
+            break;
+        }
+        value = value * 10 + (c - '0');
+    }
+    return value;
 }
 
 TestLib::CmdOptions TestLib::parse_args(std::span<char *> argv)
@@ -308,7 +389,12 @@ TestLib::CmdOptions TestLib::parse_args(std::span<char *> argv)
                          "  --gtest_also_run_disabled_tests\n"
                          "    Run tests prefixed with DISABLED_ that are skipped by default.\n"
                          "  --gtest_color=(yes|no|auto)\n"
-                         "    Enable/disable colored output.\n";
+                         "    Enable/disable colored output.\n"
+                         "  --timeout-ms=MILLISECONDS\n"
+                         "    The longest one test may take. A test that takes longer ends the run:\n"
+                         "    it is reported as failed and the exit code is 124.\n"
+                         "  --junit=FILE (also --gtest_output=xml:FILE)\n"
+                         "    Write a report in the JUnit XML format.\n";
             std::exit(0);
         } else if (arg == "--gtest_list_tests") {
             opts.list_tests = true;
@@ -327,10 +413,210 @@ TestLib::CmdOptions TestLib::parse_args(std::span<char *> argv)
             opts.filter = std::string(arg.substr(9));
         } else if (arg == "--filter" && i + 1 < argv.size()) {
             opts.filter = argv[++i];
+        } else if (arg.starts_with("--timeout-ms=")) {
+            opts.timeout_ms = to_int(arg.substr(13));
+        } else if (arg == "--timeout-ms" && i + 1 < argv.size()) {
+            opts.timeout_ms = to_int(argv[++i]);
+        } else if (arg.starts_with("--junit=")) {
+            opts.junit_file = std::string(arg.substr(8));
+        } else if (arg == "--junit" && i + 1 < argv.size()) {
+            opts.junit_file = argv[++i];
+        } else if (arg.starts_with("--gtest_output=xml:")) {
+            opts.junit_file = std::string(arg.substr(19));
         }
     }
 
     return opts;
+}
+
+namespace {
+std::string xml_escape(std::string_view text)
+{
+    std::string result;
+    result.reserve(text.size());
+    for (const char c : text) {
+        switch (c) {
+        case '&':
+            result += "&amp;";
+            break;
+        case '<':
+            result += "&lt;";
+            break;
+        case '>':
+            result += "&gt;";
+            break;
+        case '"':
+            result += "&quot;";
+            break;
+        case '\n':
+            result += "&#10;";
+            break;
+        default:
+            // The other control characters are not allowed in XML at all.
+            result.push_back(static_cast<unsigned char>(c) < 0x20 && c != '\t' ? ' ' : c);
+        }
+    }
+    return result;
+}
+
+std::string seconds(long long ms)
+{
+    return std::format("{}.{:03}", ms / 1000, ms % 1000);
+}
+
+/**
+ * @brief Ends the run when a test takes longer than it may.
+ *
+ * A thread that hangs cannot be stopped from outside, so there is no going on to the next test:
+ * the test is reported, the report file is written and the process exits at once (no
+ * destructors: they may wait for the very thing that hangs).
+ */
+class Watchdog final
+{
+public:
+    Watchdog(int timeout_ms, std::function<void()> on_timeout)
+        : m_timeout(timeout_ms)
+        , m_on_timeout(std::move(on_timeout))
+        , m_thread([this]() { watch(); })
+    {
+    }
+
+    ~Watchdog()
+    {
+        {
+            std::lock_guard<std::mutex> lock(m_mtx);
+            m_stop = true;
+        }
+        m_cv.notify_all();
+        m_thread.join();
+    }
+
+    Watchdog(const Watchdog &) = delete;
+    Watchdog &operator=(const Watchdog &) = delete;
+
+    void test_started()
+    {
+        {
+            std::lock_guard<std::mutex> lock(m_mtx);
+            m_deadline = std::chrono::steady_clock::now() + m_timeout;
+            m_armed = true;
+            ++m_test;
+        }
+        m_cv.notify_all();
+    }
+
+    void test_finished()
+    {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        m_armed = false;
+    }
+
+private:
+    void watch()
+    {
+        std::unique_lock<std::mutex> lock(m_mtx);
+        while (!m_stop) {
+            if (!m_armed) {
+                m_cv.wait(lock, [this] { return m_stop || m_armed; });
+                continue;
+            }
+            const auto test = m_test;
+            const auto deadline = m_deadline;
+            m_cv.wait_until(lock, deadline, [&] { return m_stop || !m_armed || m_test != test; });
+            if (!m_stop && m_armed && m_test == test && std::chrono::steady_clock::now() >= deadline) {
+                lock.unlock();
+                m_on_timeout(); // does not return
+                return;
+            }
+        }
+    }
+
+    const std::chrono::milliseconds m_timeout;
+    const std::function<void()> m_on_timeout;
+    std::mutex m_mtx;
+    std::condition_variable m_cv;
+    std::chrono::steady_clock::time_point m_deadline;
+    bool m_armed = false;
+    bool m_stop = false;
+    unsigned long long m_test = 0;
+    std::thread m_thread;
+};
+} // namespace
+
+void TestLib::write_junit(const Tests &tests, const std::string &file, long long total_ms)
+{
+    std::lock_guard<std::mutex> lock(failures_mutex());
+
+    std::ofstream out(file, std::ios::binary | std::ios::trunc);
+    if (!out) {
+        std::cout << "[PSI-TEST] could not write the JUnit report to " << file << std::endl;
+        return;
+    }
+
+    size_t failures = 0;
+    size_t skipped = 0;
+    for (const auto &group : tests.m_tests_list) {
+        for (const auto &tc : group) {
+            failures += tc.m_test_result.m_is_failed ? 1 : 0;
+            skipped += tc.m_test_result.m_ran ? 0 : 1;
+        }
+    }
+
+    out << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
+    out << std::format("<testsuites tests=\"{}\" failures=\"{}\" errors=\"0\" skipped=\"{}\" disabled=\"{}\" time=\"{}\">\n",
+                       tests.m_total_tests_number,
+                       failures,
+                       skipped,
+                       tests.m_disabled_count,
+                       seconds(total_ms));
+    for (const auto &[name, index] : tests.m_tests_indices) {
+        const auto &group = tests.m_tests_list[index];
+        size_t group_failures = 0;
+        size_t group_skipped = 0;
+        long long group_ms = 0;
+        for (const auto &tc : group) {
+            group_failures += tc.m_test_result.m_is_failed ? 1 : 0;
+            group_skipped += tc.m_test_result.m_ran ? 0 : 1;
+            group_ms += tc.m_test_result.m_time_ms;
+        }
+        out << std::format("  <testsuite name=\"{}\" tests=\"{}\" failures=\"{}\" errors=\"0\" skipped=\"{}\" time=\"{}\">\n",
+                           xml_escape(name),
+                           group.size(),
+                           group_failures,
+                           group_skipped,
+                           seconds(group_ms));
+        for (const auto &tc : group) {
+            const auto &result = tc.m_test_result;
+            out << std::format("    <testcase name=\"{}\" classname=\"{}\" time=\"{}\"",
+                               xml_escape(tc.m_test_name),
+                               xml_escape(tc.m_test_group),
+                               seconds(result.m_time_ms));
+            if (!result.m_ran) {
+                out << ">\n      <skipped message=\"not run: the run was ended by a test timeout\"/>\n    </testcase>\n";
+                continue;
+            }
+            if (!result.m_is_failed) {
+                out << "/>\n";
+                continue;
+            }
+            out << ">\n";
+            for (const auto &failure : result.m_failures) {
+                const auto first_line = failure.m_message.substr(0, failure.m_message.find('\n'));
+                const std::string where =
+                    failure.m_file.empty() ? std::string {} : std::format("{}:{}\n", failure.m_file, failure.m_line);
+                out << std::format("      <failure message=\"{}\" type=\"{}\">{}</failure>\n",
+                                   xml_escape(first_line),
+                                   result.m_timed_out ? "timeout" : "failure",
+                                   xml_escape(where + failure.m_message));
+            }
+            if (result.m_failures.empty()) {
+                out << "      <failure message=\"failed\" type=\"failure\"></failure>\n";
+            }
+            out << "    </testcase>\n";
+        }
+        out << "  </testsuite>\n";
+    }
+    out << "</testsuites>\n";
 }
 
 int TestLib::run(const CmdOptions &opts)
@@ -376,6 +662,43 @@ int TestLib::run(const CmdOptions &opts)
                              plural(filtered.m_tests_list.size()))
               << std::endl;
     const auto total_start = std::chrono::high_resolution_clock::now();
+
+    // A test that takes too long ends the run (see Watchdog).
+    std::unique_ptr<Watchdog> watchdog;
+    if (opts.timeout_ms > 0) {
+        watchdog = std::make_unique<Watchdog>(opts.timeout_ms, [&]() {
+            const auto now = std::chrono::high_resolution_clock::now();
+            if (auto *test = m_current_running_test) {
+                record_failure(*test,
+                               {},
+                               0,
+                               std::format("[PSI-TEST] the test took longer than {} ms: the run is ended", opts.timeout_ms));
+                {
+                    std::lock_guard<std::mutex> lock(failures_mutex());
+                    test->m_test_result.m_timed_out = true;
+                    test->m_test_result.m_ran = true;
+                    test->m_test_result.m_time_ms = opts.timeout_ms;
+                }
+                {
+                    auto c = RED();
+                    std::cout << "[  TIMEOUT ]";
+                }
+                std::cout << std::format(" {}.{} (longer than {} ms)", test->m_test_group, test->m_test_name, opts.timeout_ms)
+                          << std::endl;
+            }
+            std::cout << std::format("[PSI-TEST] the run is ended: a test that hangs cannot be stopped, the tests after "
+                                     "it were not run. Exit code {}.",
+                                     TIMEOUT_EXIT_CODE)
+                      << std::endl;
+            if (!opts.junit_file.empty()) {
+                write_junit(filtered,
+                            opts.junit_file,
+                            std::chrono::duration_cast<std::chrono::milliseconds>(now - total_start).count());
+            }
+            std::cout.flush();
+            std::_Exit(TIMEOUT_EXIT_CODE);
+        });
+    }
     for (const auto &test_idx : filtered.m_tests_indices) {
         {
             auto c = GREEN();
@@ -396,6 +719,9 @@ int TestLib::run(const CmdOptions &opts)
             m_current_running_test = &test_case;
 
             const auto tc_start = std::chrono::high_resolution_clock::now();
+            if (watchdog) {
+                watchdog->test_started();
+            }
             // A failed ASSERT_* throws to leave the test; any other exception from the code under
             // test fails only this test too. Uncaught, either one used to terminate the whole run.
             try {
@@ -408,7 +734,12 @@ int TestLib::run(const CmdOptions &opts)
                 test_case.fail_test(std::string("[PSI-TEST] uncaught exception of unknown type"));
             }
             const auto tc_end = std::chrono::high_resolution_clock::now();
+            if (watchdog) {
+                watchdog->test_finished();
+            }
             const auto tc_time = std::chrono::duration_cast<std::chrono::milliseconds>(tc_end - tc_start).count();
+            test_case.m_test_result.m_ran = true;
+            test_case.m_test_result.m_time_ms = tc_time;
             verify_and_clear_expectations(test_case);
             m_current_running_test = nullptr;
 
@@ -438,6 +769,10 @@ int TestLib::run(const CmdOptions &opts)
     }
     const auto total_end = std::chrono::high_resolution_clock::now();
     const auto total_time = std::chrono::duration_cast<std::chrono::milliseconds>(total_end - total_start).count();
+    watchdog.reset();
+    if (!opts.junit_file.empty()) {
+        write_junit(filtered, opts.junit_file, total_time);
+    }
     {
         auto c = GREEN();
         std::cout << "[==========]";
